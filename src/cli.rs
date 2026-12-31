@@ -15,16 +15,18 @@ use std::time::Instant;
 const HELP: &str = "NeuroCode - offline code graph analyzer (Rust)
 
 USAGE:
-  neurocode scan <PATH> [--out FILE] [--html FILE] [--llm-md FILE] [--focus NODE] [--exclude-dir DIR]... [--force]
+  neurocode scan <PATH> [--out FILE] [--output-dir DIR] [--html [FILE]] [--llm-md [FILE]] [--focus NODE] [--exclude-dir DIR]... [--force]
   neurocode render <graph.json> [--out FILE] [--focus NODE]
   neurocode export-llm <graph.json> [--out FILE] [--focus NODE]
 
 scan PATH scans a file or directory (respecting .gitignore), parses
-Python / JavaScript / TypeScript / Rust, and writes a graph JSON
-(default: <PATH>/.neurocode/graph.json, cache in the same folder).
---llm-md FILE additionally writes a Markdown summary you can paste
-into any LLM. --html FILE writes a standalone offline HTML graph
-(Obsidian-style; open it in any browser, no server needed).
+Python / JavaScript / TypeScript / Rust, and writes graph.json plus
+the parse cache into <PATH>/.neurocode/. The CLI exports --html
+[FILE] and --llm-md [FILE] go to ./output/ in the current directory
+instead (--output-dir to change; a bare FILE or ./FILE also lands there,
+a path with directories is used as given): graph.html is a standalone offline
+HTML graph (Obsidian-style; open it in any browser, no server
+needed), llm.md is a Markdown summary you can paste into any LLM.
 --focus NODE limits exports to one node (exact id or unique
 substring) plus its direct neighbours.
 --exclude-dir NAME skips extra folders by name (repeatable).
@@ -36,8 +38,12 @@ scaffold package (settings.py + wsgi/asgi) are always skipped.
 struct Opts {
     positional: Vec<String>,
     out: Option<String>,
-    html: Option<String>,
-    llm_md: Option<String>,
+    output_dir: Option<String>,
+    // Tri-state for optional-value flags: None = not requested,
+    // Some(None) = requested with the default output file name,
+    // Some(Some(path)) = explicit path.
+    html: Option<Option<String>>,
+    llm_md: Option<Option<String>>,
     focus: Option<String>,
     exclude_dirs: Vec<String>,
     force: bool,
@@ -47,6 +53,7 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
     let mut o = Opts {
         positional: Vec::new(),
         out: None,
+        output_dir: None,
         html: None,
         llm_md: None,
         focus: None,
@@ -64,8 +71,9 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
         };
         match a.as_str() {
             "--out" => o.out = Some(value(&mut i)?),
-            "--html" => o.html = Some(value(&mut i)?),
-            "--llm-md" => o.llm_md = Some(value(&mut i)?),
+            "--output-dir" => o.output_dir = Some(value(&mut i)?),
+            "--html" => o.html = Some(opt_value(args, &mut i)),
+            "--llm-md" => o.llm_md = Some(opt_value(args, &mut i)),
             "--focus" => o.focus = Some(value(&mut i)?),
             "--exclude-dir" => o.exclude_dirs.push(value(&mut i)?),
             "--force" => o.force = true,
@@ -75,6 +83,45 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
         i += 1;
     }
     Ok(o)
+}
+
+/// Optional flag value: consume the next argument only when present
+/// and not another flag.
+fn opt_value(args: &[String], i: &mut usize) -> Option<String> {
+    match args.get(*i + 1) {
+        Some(next) if !next.starts_with("--") => {
+            *i += 1;
+            Some(next.clone())
+        }
+        _ => None,
+    }
+}
+
+/// Resolve an optional-value export path: explicit paths containing a
+/// directory are used as given; bare filenames land in the output
+/// folder; no value means the default file name there.
+fn resolve_output(explicit: &Option<String>, output_dir: &Path, default_name: &str) -> PathBuf {
+    match explicit {
+        None => output_dir.join(default_name),
+        Some(p) => {
+            let pb = PathBuf::from(p);
+            // Bare filenames and ./name count as "no directory given"
+            // and land in the output folder; real directories and
+            // absolute paths are honored as given.
+            let bare = match pb.parent() {
+                None => true,
+                Some(parent) => parent.as_os_str().is_empty() || parent == Path::new("."),
+            };
+            if bare {
+                match pb.file_name() {
+                    Some(name) => output_dir.join(name),
+                    None => output_dir.join(default_name),
+                }
+            } else {
+                pb
+            }
+        }
+    }
 }
 
 fn display_root(p: &Path) -> String {
@@ -116,7 +163,14 @@ fn cmd_scan(args: &[String]) -> i32 {
         (root_abs.clone(), scanner::collect_files(&root_abs, &opts.exclude_dirs))
     };
 
-    let outcome = scanner::scan_parsed(&base, &works, opts.force);
+    // Graph + cache stay in the scanned project's hidden .neurocode
+    // folder; CLI exports (HTML/LLM Markdown) go to ./output/ in the
+    // current directory (or --output-dir when given).
+    let output_dir = match &opts.output_dir {
+        Some(d) => PathBuf::from(d),
+        None => PathBuf::from("output"),
+    };
+    let outcome = scanner::scan_parsed(&base.join(".neurocode"), &works, opts.force);
     let files = outcome.files;
     let langs = outcome.langs;
     let hits = outcome.cache_hits;
@@ -127,7 +181,7 @@ fn cmd_scan(args: &[String]) -> i32 {
 
     let out_path = match &opts.out {
         Some(p) => PathBuf::from(p),
-        None => scanner::cache_dir(&base).join("graph.json"),
+        None => base.join(".neurocode").join("graph.json"),
     };
     let write_file = |path: &Path, content: &str| -> Result<(), String> {
         if let Some(parent) = path.parent() {
@@ -146,14 +200,15 @@ fn cmd_scan(args: &[String]) -> i32 {
     }
 
     let mut llm_note = String::new();
-    if let Some(md_path) = &opts.llm_md {
+    if let Some(md_opt) = &opts.llm_md {
+        let md_path = resolve_output(md_opt, &output_dir, "llm.md");
         match llm_markdown(&graph, Some(&files), opts.focus.as_deref()) {
             Ok(md) => {
-                if let Err(e) = write_file(Path::new(md_path), &md) {
+                if let Err(e) = write_file(&md_path, &md) {
                     eprintln!("error: {e}");
                     return 1;
                 }
-                llm_note = format!("\nLLM markdown : {} ({})", md_path, opts.focus.as_deref().map(|f| format!("focus: {f}")).unwrap_or_else(|| "full graph".into()));
+                llm_note = format!("\nLLM markdown : {} ({})", display_root(&md_path), opts.focus.as_deref().map(|f| format!("focus: {f}")).unwrap_or_else(|| "full graph".into()));
             }
             Err(e) => {
                 eprintln!("error: {e}");
@@ -163,14 +218,15 @@ fn cmd_scan(args: &[String]) -> i32 {
     }
 
     let mut html_note = String::new();
-    if let Some(html_path) = &opts.html {
+    if let Some(html_opt) = &opts.html {
+        let html_path = resolve_output(html_opt, &output_dir, "graph.html");
         match crate::view::render_html(&graph, opts.focus.as_deref()) {
             Ok(html) => {
-                if let Err(e) = write_file(Path::new(html_path), &html) {
+                if let Err(e) = write_file(&html_path, &html) {
                     eprintln!("error: {e}");
                     return 1;
                 }
-                html_note = format!("\nHTML graph   : {}", html_path);
+                html_note = format!("\nHTML graph   : {}", display_root(&html_path));
             }
             Err(e) => {
                 eprintln!("error: {e}");

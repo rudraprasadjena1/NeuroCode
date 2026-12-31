@@ -23,11 +23,6 @@ pub(crate) struct ScanOutcome {
     pub(crate) cache_hits: usize,
 }
 
-/// Where the scan cache and default graph output live for a scan root.
-pub(crate) fn cache_dir(base: &Path) -> PathBuf {
-    base.join(".neurocode")
-}
-
 /// Walk `base` respecting .gitignore (even outside a git repo) and
 /// yielding every source file with a supported extension, sorted.
 pub(crate) fn collect_files(base: &Path, extra_excludes: &[String]) -> Vec<WorkItem> {
@@ -54,7 +49,11 @@ pub(crate) fn collect_files(base: &Path, extra_excludes: &[String]) -> Vec<WorkI
         .git_ignore(true)
         .filter_entry(move |e| {
             let name = e.file_name().to_string_lossy();
-            !skip_dirs.contains(name.as_ref()) && !name.ends_with(".egg-info")
+            // Skip our own root-level output folder (but not a legit
+            // source folder named "output" deeper in the tree).
+            !(name == "output" && e.depth() == 1)
+                && !skip_dirs.contains(name.as_ref())
+                && !name.ends_with(".egg-info")
         });
     let mut items: Vec<WorkItem> = Vec::new();
     for entry in wb.build() {
@@ -121,10 +120,10 @@ fn fnv1a(data: &[u8]) -> String {
     format!("{h:016x}")
 }
 
-/// Parse every work item, reusing `<base>/.neurocode/cache.json`
-/// entries whose content hash is unchanged (unless `force`).
-pub(crate) fn scan_parsed(base: &Path, works: &[WorkItem], force: bool) -> ScanOutcome {
-    let dir = cache_dir(base);
+/// Parse every work item, reusing `<cache_dir>/cache.json` entries
+/// whose content hash is unchanged (unless `force`).
+pub(crate) fn scan_parsed(cache_dir: &Path, works: &[WorkItem], force: bool) -> ScanOutcome {
+    let dir = cache_dir;
     let mut cache = Cache::default();
     if !force {
         if let Ok(text) = fs::read_to_string(dir.join("cache.json")) {

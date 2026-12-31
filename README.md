@@ -91,14 +91,14 @@ cargo build --release    # optional, faster: ./target/release/neurocode
 **Scan a project and open its mind map:**
 
 ```bash
-neurocode scan /path/to/your/project --html my-graph.html
-# then open my-graph.html in any browser — no server needed
+neurocode scan /path/to/your/project --html
+# then open ./output/graph.html in any browser — no server needed
 ```
 
 **Other commands:**
 
 ```bash
-neurocode scan <PATH> [--out FILE] [--html FILE] [--llm-md FILE] [--focus NODE] [--exclude-dir DIR]... [--force]
+neurocode scan <PATH> [--out FILE] [--output-dir DIR] [--html [FILE]] [--llm-md [FILE]] [--focus NODE] [--exclude-dir DIR]... [--force]
 neurocode render <graph.json> [--out FILE] [--focus NODE]     # HTML from an existing graph
 neurocode export-llm <graph.json> [--out FILE] [--focus NODE] # Markdown for an LLM (stdout if no --out)
 neurocode --help
@@ -107,8 +107,8 @@ neurocode --help
 Examples:
 
 ```bash
-# Full combo: graph JSON + HTML mind map + LLM summary
-neurocode scan . --html graph.html --llm-md llm.md
+# Full combo: graph JSON (in .neurocode/) + HTML mind map + LLM summary (in output/)
+neurocode scan . --html --llm-md
 
 # Just one function's neighbourhood, as LLM context
 neurocode scan . --llm-md context.md --focus "views.py::user_list"
@@ -120,7 +120,7 @@ neurocode scan . --exclude-dir legacy --exclude-dir "src/generated"
 neurocode render .neurocode/graph.json --out graph.html
 ```
 
-**Output files:** scanning writes `<PATH>/.neurocode/graph.json` (machine-readable graph) and `cache.json` (parse cache) inside the scanned project — add `.neurocode` to that project's `.gitignore`. A scan prints a summary like:
+**Output files:** the graph and its parse cache stay in the hidden `<PATH>/.neurocode/` folder (`graph.json`, `cache.json`) — add `.neurocode` to the scanned project's `.gitignore`. The CLI exports `--html` / `--llm-md` go to the visible `./output/` folder in the current directory instead (`graph.html`, `llm.md`; `--output-dir` to change; a bare filename or `./name` also lands there, a path with directories is used as given), and a root-level `output/` folder is skipped on subsequent scans of that directory. A scan prints a summary like:
 
 ```text
 NeuroCode scan: /path/to/project
