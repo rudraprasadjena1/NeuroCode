@@ -69,7 +69,7 @@ flowchart LR
 - `.gitignore`-aware walk; junk excluded by default: `node_modules`, `.next`/`.nuxt`, `dist`/`build`/`out`, `target`, venvs & tool caches, `vendor`, Django `migrations/` + `staticfiles/`, `*.min.js`, `manage.py`, and Django's generated startproject package (`settings.py` + `wsgi.py`/`asgi.py` folder — plumbing, not workflow)
 - `--exclude-dir NAME` (repeatable) for anything project-specific
 - Parallel parsing (rayon) + content-hash cache in `.neurocode/cache.json`
-- Call resolution: same-file → imported-file → globally-unique definition, never guessing between ambiguous candidates; Python relative imports (`from .services`, `..utils`, `from . import x`) resolve against the importing file's package. Every scan reports a resolution breakdown (same-file/imported/unique vs external/unknown/ambiguous)
+- Call resolution: same-file → imported-file → globally-unique definition, never guessing between ambiguous candidates; Python relative imports (`from .services`, `..utils`, `from . import x`) resolve against the importing file's package. Every scan reports a resolution breakdown (same-file/imported/unique vs external/unknown/ambiguous), and `neurocode doctor` expands the unresolved side into subcategories (builtin/stdlib, Django/framework, React/TypeScript, dynamic dispatch, external-other) plus cache health. Resolved/unresolved counts are per call *site*; graph edges are unique (caller, callee) pairs, so resolved sites ≥ call edges
 
 ### LLM export (optional, offline)
 - CLI: `--llm-md out.md` during scan, or `export-llm graph.json` afterwards
@@ -103,6 +103,7 @@ neurocode scan /path/to/your/project --html
 neurocode scan <PATH> [--out FILE] [--output-dir DIR] [--html [FILE]] [--llm-md [FILE]] [--focus NODE] [--exclude-dir DIR]... [--force]
 neurocode render <graph.json> [--out FILE] [--focus NODE]     # HTML from an existing graph
 neurocode export-llm <graph.json> [--out FILE] [--focus NODE] # Markdown for an LLM (stdout if no --out)
+neurocode doctor <PATH> [--force]                                  # analysis health report
 neurocode --help
 ```
 
@@ -128,9 +129,9 @@ neurocode render .neurocode/graph.json --out graph.html
 NeuroCode scan: /path/to/project
 Files          : 5 (python: 2, tsx: 2, typescript: 1)
 Functions      : 9
-Edges          : 9 contains, 5 calls, 1 imports
-Resolved       : 5 (same-file: 3, imported: 2, unique: 0)
-Unresolved     : 0 (external/unknown: 0, ambiguous: 0)
+Edges          : 9 contains, 5 calls, 1 imports (unique pairs)
+Resolved sites : 5 (same-file: 3, imported: 2, unique: 0)
+Unresolved sites: 0 (external/unknown: 0, ambiguous: 0)
 Cache          : 0 hit(s), 5 parsed
 Elapsed        : 13 ms
 ```

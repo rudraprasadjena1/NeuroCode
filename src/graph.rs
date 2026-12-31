@@ -273,6 +273,71 @@ fn pick_candidate(cands: &[&Sym], caller_q: Option<&str>) -> Option<String> {
     None
 }
 
+/// Heuristic subcategory for a call with no definition in the scanned
+/// project. Name-based only — intended for doctor reporting, not edges.
+fn classify_external(callee: &str, bare: &str, lang: Lang) -> &'static str {
+    const DJANGO_NAMES: &[&str] = &[
+        "get_object_or_404", "get_list_or_404", "JsonResponse", "HttpResponse",
+        "HttpResponseRedirect", "HttpResponseBadRequest", "HttpResponseNotFound",
+        "PermissionDenied", "reverse", "reverse_lazy", "render", "redirect",
+        "login_required", "permission_required", "user_passes_test", "csrf_exempt",
+        "require_GET", "require_POST", "require_http_methods", "ValidationError",
+        "APIView", "GenericAPIView", "ModelViewSet", "ReadOnlyModelViewSet",
+        "ModelSerializer", "IsAuthenticated", "IsAdminUser", "AllowAny",
+        "BasePermission", "get_queryset", "get_object", "get_serializer",
+        "get_serializer_class", "get_permissions", "perform_create",
+        "perform_update", "perform_destroy", "check_object_permissions",
+        "handle_exception", "finalize_response", "initialize_request", "as_view",
+    ];
+    if DJANGO_NAMES.contains(&bare)
+        || callee.contains(".objects")
+        || callee.starts_with("serializers.")
+        || callee.starts_with("status.")
+    {
+        return "django";
+    }
+    let is_web = matches!(lang, Lang::JavaScript | Lang::TypeScript | Lang::Tsx);
+    let mut ch = bare.chars();
+    let hook = ch.next() == Some('u')
+        && ch.next() == Some('s')
+        && ch.next() == Some('e')
+        && ch.next().map(|c| c.is_ascii_uppercase()).unwrap_or(false);
+    let web_global = matches!(
+        bare,
+        "fetch" | "setTimeout" | "setInterval" | "clearTimeout" | "clearInterval"
+            | "requestAnimationFrame" | "cancelAnimationFrame"
+    );
+    let capitalized = bare
+        .chars()
+        .next()
+        .map(|c| c.is_ascii_uppercase())
+        .unwrap_or(false);
+    if is_web && (hook || web_global || capitalized) {
+        return "react";
+    }
+    const BUILTIN_NAMES: &[&str] = &[
+        "print", "len", "str", "int", "float", "bool", "list", "dict", "set",
+        "tuple", "frozenset", "range", "isinstance", "issubclass", "type", "super",
+        "object", "enumerate", "zip", "map", "filter", "min", "max", "sum", "abs",
+        "round", "open", "getattr", "setattr", "hasattr", "delattr", "callable",
+        "repr", "id", "hash", "sorted", "reversed", "any", "all", "iter", "next",
+        "property", "staticmethod", "classmethod", "vars", "dir", "bytes",
+        "bytearray", "complex", "divmod", "format", "input", "ord", "chr", "hex",
+        "oct", "bin", "pow", "ValueError", "TypeError", "KeyError", "IndexError",
+        "RuntimeError", "AttributeError", "ImportError", "Exception", "OSError",
+        "parseInt", "parseFloat", "isNaN", "isFinite", "encodeURIComponent",
+        "decodeURIComponent", "encodeURI", "decodeURI", "String", "Number",
+        "Boolean", "Array", "Object", "Promise", "Error", "Symbol", "BigInt",
+    ];
+    if BUILTIN_NAMES.contains(&bare) {
+        return "builtin";
+    }
+    if callee.contains('.') || callee.contains("::") {
+        return "dynamic";
+    }
+    "other"
+}
+
 pub(crate) struct Stats {
     pub(crate) functions: usize,
     pub(crate) contains: usize,
@@ -284,6 +349,11 @@ pub(crate) struct Stats {
     pub(crate) resolved_unique: usize,
     pub(crate) unresolved_external: usize,
     pub(crate) unresolved_ambiguous: usize,
+    pub(crate) unresolved_builtin: usize,
+    pub(crate) unresolved_django: usize,
+    pub(crate) unresolved_react: usize,
+    pub(crate) unresolved_dynamic: usize,
+    pub(crate) unresolved_external_other: usize,
     pub(crate) cache_hits: usize,
     pub(crate) cache_misses: usize,
 }
@@ -378,6 +448,11 @@ pub(crate) fn build_graph(
     let mut resolved_unique = 0usize;
     let mut unresolved_external = 0usize;
     let mut unresolved_ambiguous = 0usize;
+    let mut unresolved_builtin = 0usize;
+    let mut unresolved_django = 0usize;
+    let mut unresolved_react = 0usize;
+    let mut unresolved_dynamic = 0usize;
+    let mut unresolved_external_other = 0usize;
     for (file, parsed) in files {
         for call in &parsed.calls {
             let caller_node = match &call.caller {
@@ -432,7 +507,16 @@ pub(crate) fn build_graph(
                 }
                 None => match table.get(&bare) {
                     Some(c) if !c.is_empty() => unresolved_ambiguous += 1,
-                    _ => unresolved_external += 1,
+                    _ => {
+                        unresolved_external += 1;
+                        match classify_external(&call.callee, &bare, langs[file]) {
+                            "builtin" => unresolved_builtin += 1,
+                            "django" => unresolved_django += 1,
+                            "react" => unresolved_react += 1,
+                            "dynamic" => unresolved_dynamic += 1,
+                            _ => unresolved_external_other += 1,
+                        }
+                    }
                 },
             }
         }
@@ -449,6 +533,11 @@ pub(crate) fn build_graph(
         resolved_unique,
         unresolved_external,
         unresolved_ambiguous,
+        unresolved_builtin,
+        unresolved_django,
+        unresolved_react,
+        unresolved_dynamic,
+        unresolved_external_other,
         cache_hits: 0,
         cache_misses: 0,
     };

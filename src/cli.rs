@@ -18,6 +18,7 @@ USAGE:
   neurocode scan <PATH> [--out FILE] [--output-dir DIR] [--html [FILE]] [--llm-md [FILE]] [--focus NODE] [--exclude-dir DIR]... [--force]
   neurocode render <graph.json> [--out FILE] [--focus NODE]
   neurocode export-llm <graph.json> [--out FILE] [--focus NODE]
+  neurocode doctor <PATH> [--exclude-dir DIR]... [--force]
 
 scan PATH scans a file or directory (respecting .gitignore), parses
 Python / JavaScript / TypeScript / Rust, and writes graph.json plus
@@ -129,6 +130,37 @@ fn display_root(p: &Path) -> String {
     s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
 }
 
+fn collect_works(
+    root_abs: &Path,
+    exclude_dirs: &[String],
+) -> Result<(PathBuf, Vec<WorkItem>), String> {
+    if root_abs.is_file() {
+        let Some(lang) = Lang::from_path(root_abs) else {
+            return Err(format!("unsupported file type: {}", root_abs.display()));
+        };
+        let base = root_abs.parent().unwrap_or(root_abs).to_path_buf();
+        let rel = root_abs.file_name().unwrap().to_string_lossy().to_string();
+        Ok((base, vec![WorkItem { rel, abs: root_abs.to_path_buf(), lang }]))
+    } else {
+        Ok((
+            root_abs.to_path_buf(),
+            scanner::collect_files(root_abs, exclude_dirs),
+        ))
+    }
+}
+
+fn lang_breakdown(langs: &BTreeMap<String, Lang>) -> String {
+    let mut by_lang: BTreeMap<&str, usize> = BTreeMap::new();
+    for l in langs.values() {
+        *by_lang.entry(l.name()).or_default() += 1;
+    }
+    by_lang
+        .iter()
+        .map(|(k, v)| format!("{k}: {v}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn cmd_scan(args: &[String]) -> i32 {
     let opts = match parse_opts(args) {
         Ok(o) => o,
@@ -151,16 +183,12 @@ fn cmd_scan(args: &[String]) -> i32 {
     };
     let start = Instant::now();
 
-    let (base, works): (PathBuf, Vec<WorkItem>) = if root_abs.is_file() {
-        let Some(lang) = Lang::from_path(&root_abs) else {
-            eprintln!("error: unsupported file type: {}", root_abs.display());
+    let (base, works) = match collect_works(&root_abs, &opts.exclude_dirs) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("error: {e}");
             return 1;
-        };
-        let base = root_abs.parent().unwrap_or(&root_abs).to_path_buf();
-        let rel = root_abs.file_name().unwrap().to_string_lossy().to_string();
-        (base, vec![WorkItem { rel, abs: root_abs.clone(), lang }])
-    } else {
-        (root_abs.clone(), scanner::collect_files(&root_abs, &opts.exclude_dirs))
+        }
     };
 
     // Graph + cache stay in the scanned project's hidden .neurocode
@@ -235,21 +263,67 @@ fn cmd_scan(args: &[String]) -> i32 {
         }
     }
 
-    let mut by_lang: BTreeMap<&str, usize> = BTreeMap::new();
-    for l in langs.values() {
-        *by_lang.entry(l.name()).or_default() += 1;
-    }
-    let lang_str = by_lang.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join(", ");
+    let lang_str = lang_breakdown(&langs);
 
     println!("NeuroCode scan: {}", display_root(&base));
     println!("Files          : {} ({})", files.len(), lang_str);
     println!("Functions      : {}", stats.functions);
-    println!("Edges          : {} contains, {} calls, {} imports", stats.contains, stats.calls, stats.imports);
-    println!("Resolved       : {} (same-file: {}, imported: {}, unique: {})", stats.resolved_same_file + stats.resolved_imported + stats.resolved_unique, stats.resolved_same_file, stats.resolved_imported, stats.resolved_unique);
-    println!("Unresolved     : {} (external/unknown: {}, ambiguous: {})", stats.unresolved_calls, stats.unresolved_external, stats.unresolved_ambiguous);
+    println!("Edges          : {} contains, {} calls, {} imports (unique pairs)", stats.contains, stats.calls, stats.imports);
+    println!("Resolved sites : {} (same-file: {}, imported: {}, unique: {})", stats.resolved_same_file + stats.resolved_imported + stats.resolved_unique, stats.resolved_same_file, stats.resolved_imported, stats.resolved_unique);
+    println!("Unresolved sites: {} (external/unknown: {}, ambiguous: {})", stats.unresolved_calls, stats.unresolved_external, stats.unresolved_ambiguous);
     println!("Cache          : {} hit(s), {} parsed", stats.cache_hits, stats.cache_misses);
     println!("Elapsed        : {} ms", start.elapsed().as_millis());
     println!("Graph          : {}{}{}", display_root(&out_path), llm_note, html_note);
+    0
+}
+
+fn cmd_doctor(args: &[String]) -> i32 {
+    let opts = match parse_opts(args) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("error: {e}\n\n{HELP}");
+            return 2;
+        }
+    };
+    let root_in = opts.positional.first().cloned().unwrap_or_else(|| ".".to_string());
+    let root_abs = match fs::canonicalize(&root_in) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("error: cannot access '{root_in}': {e}");
+            return 1;
+        }
+    };
+    let (base, works) = match collect_works(&root_abs, &opts.exclude_dirs) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+    let outcome = scanner::scan_parsed(&base.join(".neurocode"), &works, opts.force);
+    let (graph, stats) = build_graph(&display_root(&base), &outcome.files, &outcome.langs);
+    let py_import_edges = graph
+        .edges
+        .iter()
+        .filter(|e| {
+            e.kind == "imports"
+                && (e.source.ends_with(".py") || e.source.ends_with(".pyw"))
+        })
+        .count();
+    println!("NeuroCode doctor: {}", display_root(&base));
+    println!("Files          : {} ({})", outcome.files.len(), lang_breakdown(&outcome.langs));
+    println!("Functions      : {}", stats.functions);
+    println!("Edges          : {} contains, {} calls, {} imports (unique pairs; python import edges: {})", stats.contains, stats.calls, stats.imports, py_import_edges);
+    println!("Cache          : {} hit(s), {} parsed", outcome.cache_hits, outcome.files.len() - outcome.cache_hits);
+    println!("Resolved sites : {} (same-file: {}, imported: {}, unique: {})", stats.resolved_same_file + stats.resolved_imported + stats.resolved_unique, stats.resolved_same_file, stats.resolved_imported, stats.resolved_unique);
+    println!("Unresolved sites: {}", stats.unresolved_calls);
+    println!("  ambiguous          : {}", stats.unresolved_ambiguous);
+    println!("  external/unknown   : {}", stats.unresolved_external);
+    println!("    builtin/stdlib   : {}", stats.unresolved_builtin);
+    println!("    django/framework : {}", stats.unresolved_django);
+    println!("    react/typescript : {}", stats.unresolved_react);
+    println!("    dynamic-dispatch : {}", stats.unresolved_dynamic);
+    println!("    external-other   : {}", stats.unresolved_external_other);
     0
 }
 
@@ -372,6 +446,7 @@ pub(crate) fn run() -> i32 {
         Some("scan") => cmd_scan(&args[1..]),
         Some("export-llm") => cmd_export(&args[1..]),
         Some("render") => cmd_render(&args[1..]),
+        Some("doctor") => cmd_doctor(&args[1..]),
         Some(other) => {
             eprintln!("error: unknown command '{other}'\n\n{HELP}");
             2

@@ -246,3 +246,69 @@ fn llm_export_includes_signatures_docstrings_snippets() {
     assert!(focused.contains("audit()"), "snippet body missing:\n{focused}");
     cleanup(&root);
 }
+
+#[test]
+fn doctor_reports_resolution_breakdown() {
+    let root = prepare("doctor");
+    let out = Command::new(env!("CARGO_BIN_EXE_neurocode"))
+        .arg("doctor")
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "doctor failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(stdout.contains("NeuroCode doctor:"), "stdout: {stdout}");
+    assert!(stdout.contains("ambiguous"), "stdout: {stdout}");
+    assert!(stdout.contains("external/unknown"), "stdout: {stdout}");
+    assert!(stdout.contains("python import edges:"), "stdout: {stdout}");
+    cleanup(&root);
+}
+
+#[test]
+fn resolution_precision_recall_on_fixture() {
+    let root = prepare("pr");
+    let (g, _) = scan(&root, &["--force"]);
+    // Hand-labelled internal call edges for the fixture: every call
+    // edge in the graph must be one of these (precision), and every
+    // one of these must be present (recall).
+    let expected: HashSet<(String, String)> = [
+        ("pyrel/app/api/views.py::view_users", "pyrel/app/services.py::user_service"),
+        ("pyrel/app/api/views.py::view_users", "pyrel/app/api/helpers.py::greet_helper"),
+        ("pyrel/app/api/views.py::view_users", "pyrel/app/api/helpers.py::helper_fn"),
+        ("pyrel/app/api/deep.py::deep_call", "pyrel/app/utils.py::util_fn"),
+        ("pyrel/app/services.py::user_service", "pyrel/app/services.py::audit"),
+        ("amb/uses.py::Svc.go_audit", "amb/mod_a.py::Svc.audit_unique"),
+        ("web/app.ts::start_web", "web/util.ts::fetch_title"),
+        ("web/util.ts::fetch_title", "web/util.ts::title_helper"),
+        ("rs/src/main.rs::main", "rs/src/util.rs::rs_helper"),
+        ("rs/src/util.rs::rs_helper", "rs/src/util.rs::rs_other"),
+        ("rs/src/main.rs::local_entry", "rs/src/main.rs::main"),
+    ]
+    .into_iter()
+    .map(|(a, b)| (a.to_string(), b.to_string()))
+    .collect();
+    let actual: HashSet<(String, String)> = g["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "calls")
+        .map(|e| {
+            (
+                e["source"].as_str().unwrap().to_string(),
+                e["target"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    let tp = expected.intersection(&actual).count();
+    let fp: Vec<_> = actual.difference(&expected).collect();
+    let missing: Vec<_> = expected.difference(&actual).collect();
+    let precision = tp as f64 / actual.len() as f64;
+    let recall = tp as f64 / expected.len() as f64;
+    assert_eq!(precision, 1.0, "false positives: {fp:?}");
+    assert_eq!(recall, 1.0, "false negatives: {missing:?}");
+    cleanup(&root);
+}
