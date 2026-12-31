@@ -21,29 +21,57 @@ impl<'a> Collector<'a> {
             "import_statement" => self.collect_python_imports(node),
             "import_from_statement" => {
                 if let Some(m) = self.field_text(node, "module_name") {
-                    // Also try `module.name`: `from pkg import util`
-                    // usually means the submodule pkg/util.py.
-                    // Imported names are dotted_name/aliased_import
-                    // children (the module_name child is skipped).
-                    let module_node = node.child_by_field_name("module_name");
-                    for child in self.children(node) {
-                        if Some(child) == module_node {
-                            continue;
+                    // Resolve relative imports (`.services`, `..utils`,
+                    // `from . import x`) to absolute dotted paths using
+                    // this file's package segments: each extra dot walks
+                    // one package up. Absolute imports pass through.
+                    let dots = m.chars().take_while(|c| *c == '.').count();
+                    let module: Option<String> = if dots == 0 {
+                        Some(m)
+                    } else if self.pkg_segments.len() >= dots - 1 {
+                        let rest = &m[dots..];
+                        let mut abs = self.pkg_segments
+                            [..self.pkg_segments.len() - (dots - 1)]
+                            .join(".");
+                        if !rest.is_empty() {
+                            if !abs.is_empty() {
+                                abs.push('.');
+                            }
+                            abs.push_str(rest);
                         }
-                        let imported = match child.kind() {
-                            "identifier" | "dotted_name" => {
-                                Some(self.text(child).trim().to_string())
+                        Some(abs)
+                    } else {
+                        None
+                    };
+                    if let Some(module) = module {
+                        // Also try `module.name`: `from pkg import util`
+                        // usually means the submodule pkg/util.py.
+                        // Imported names are dotted_name/aliased_import
+                        // children (the module_name child is skipped).
+                        let module_node = node.child_by_field_name("module_name");
+                        for child in self.children(node) {
+                            if Some(child) == module_node {
+                                continue;
                             }
-                            "aliased_import" => self.field_text(child, "name"),
-                            _ => None,
-                        };
-                        if let Some(name) = imported {
-                            if !m.starts_with('.') {
-                                self.imports.push(format!("{m}.{name}"));
+                            let imported = match child.kind() {
+                                "identifier" | "dotted_name" => {
+                                    Some(self.text(child).trim().to_string())
+                                }
+                                "aliased_import" => self.field_text(child, "name"),
+                                _ => None,
+                            };
+                            if let Some(name) = imported {
+                                if module.is_empty() {
+                                    self.imports.push(name);
+                                } else {
+                                    self.imports.push(format!("{module}.{name}"));
+                                }
                             }
+                        }
+                        if !module.is_empty() {
+                            self.imports.push(module);
                         }
                     }
-                    self.imports.push(m);
                 }
             }
             "call" => self.record_call(node),

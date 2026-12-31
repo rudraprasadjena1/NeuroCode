@@ -4,6 +4,7 @@
 ![Tree-sitter](https://img.shields.io/badge/Tree--sitter-AST%20parsing-brightgreen)
 ![Cytoscape.js](https://img.shields.io/badge/Cytoscape.js-graph%20view-7aa2f7)
 ![Status](https://img.shields.io/badge/Status-Active%20Development-orange)
+![CI](https://github.com/rudraprasadjena1/NeuroCode/actions/workflows/ci.yml/badge.svg)
 ![Inspired By](https://img.shields.io/badge/Inspired%20By-Obsidian-purple)
 ![Offline](https://img.shields.io/badge/100%25-Offline-black)
 ![License](https://img.shields.io/badge/License-MIT-green)
@@ -68,11 +69,12 @@ flowchart LR
 - `.gitignore`-aware walk; junk excluded by default: `node_modules`, `.next`/`.nuxt`, `dist`/`build`/`out`, `target`, venvs & tool caches, `vendor`, Django `migrations/` + `staticfiles/`, `*.min.js`, `manage.py`, and Django's generated startproject package (`settings.py` + `wsgi.py`/`asgi.py` folder — plumbing, not workflow)
 - `--exclude-dir NAME` (repeatable) for anything project-specific
 - Parallel parsing (rayon) + content-hash cache in `.neurocode/cache.json`
-- Call resolution: same-file → imported-file → globally-unique definition; ambiguous/external calls are counted as *unresolved* rather than guessed
+- Call resolution: same-file → imported-file → globally-unique definition, never guessing between ambiguous candidates; Python relative imports (`from .services`, `..utils`, `from . import x`) resolve against the importing file's package. Every scan reports a resolution breakdown (same-file/imported/unique vs external/unknown/ambiguous)
 
 ### LLM export (optional, offline)
 - CLI: `--llm-md out.md` during scan, or `export-llm graph.json` afterwards
 - `--focus NODE` limits the export to one node + its direct neighbours — the cheapest useful context you can paste into any LLM
+- Focused exports include **source context**: per-function signatures and Python docstrings in full exports, plus bounded source snippets (first lines with line ranges, hard-capped) for the focused neighbourhood
 - Also available from inside the HTML graph (Copy LLM summary / Copy LLM context). No API is ever called; you paste where you like
 
 ---
@@ -127,7 +129,8 @@ NeuroCode scan: /path/to/project
 Files          : 5 (python: 2, tsx: 2, typescript: 1)
 Functions      : 9
 Edges          : 9 contains, 5 calls, 1 imports
-Unresolved     : 0 call(s) (external or ambiguous)
+Resolved       : 5 (same-file: 3, imported: 2, unique: 0)
+Unresolved     : 0 (external/unknown: 0, ambiguous: 0)
 Cache          : 0 hit(s), 5 parsed
 Elapsed        : 13 ms
 ```
@@ -209,6 +212,16 @@ NeuroCode/
 - Chained/subscript calls (`foo()()`, `handlers[i]()`) and Rust macros are skipped in v0.1
 - The HTML layout is a heuristic grouped/ring layout; on very large repos use `Force` layout, pan/zoom, search and `--focus` exports
 - Generated HTML embeds Cytoscape.js, so each file is ~460 KB (still a single portable file)
+
+## 🧪 Testing & CI
+
+Integration tests live in `tests/integration.rs` against the committed fixture project in `tests/fixtures/sample/` (Python relative imports, ambiguous same-prefix calls, generated/scaffold exclusions, JS/TS + Rust cross-file calls, cache behaviour, source-aware LLM export). Each test copies the fixture to a temp dir and runs the real binary:
+
+```bash
+cargo test
+```
+
+CI (`.github/workflows/ci.yml`) runs `cargo test` plus a release build on Ubuntu and Windows for every push and pull request.
 
 ## 🗺️ Roadmap
 

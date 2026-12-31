@@ -71,6 +71,9 @@ pub(crate) struct Collector<'a> {
     pub(crate) functions: Vec<FunctionDef>,
     pub(crate) imports: Vec<String>,
     pub(crate) calls: Vec<CallSite>,
+    /// Directory segments of the current file (its package path),
+    /// used to resolve Python relative imports.
+    pub(crate) pkg_segments: Vec<String>,
     /// Class / impl / module name stack used to qualify definitions.
     prefix: Vec<String>,
     /// Qualified names of enclosing functions (innermost last).
@@ -78,13 +81,18 @@ pub(crate) struct Collector<'a> {
 }
 
 impl<'a> Collector<'a> {
-    pub(crate) fn new(lang: Lang, src: &'a [u8]) -> Self {
+    pub(crate) fn new(lang: Lang, src: &'a [u8], rel_path: &str) -> Self {
+        let dir = match rel_path.rsplit_once('/') {
+            Some((d, _)) => d,
+            None => "",
+        };
         Self {
             lang,
             src,
             functions: Vec::new(),
             imports: Vec::new(),
             calls: Vec::new(),
+            pkg_segments: dir.split('/').filter(|s| !s.is_empty()).map(|s| s.to_string()).collect(),
             prefix: Vec::new(),
             fn_stack: Vec::new(),
         }
@@ -126,10 +134,15 @@ impl<'a> Collector<'a> {
             return;
         };
         let qualified = self.qualified(&name);
+        let (signature, docstring, snippet) = self.capture_source_context(node);
         self.functions.push(FunctionDef {
             name: name.clone(),
             qualified: qualified.clone(),
             line: node.start_position().row + 1,
+            end_line: node.end_position().row + 1,
+            signature,
+            docstring,
+            snippet,
         });
         self.prefix.push(name);
         self.fn_stack.push(qualified);
@@ -147,6 +160,71 @@ impl<'a> Collector<'a> {
         self.prefix.push(name);
         self.visit_children(node);
         self.prefix.pop();
+    }
+
+    /// Bounded source context for LLM export: first line as the
+    /// signature, a Python docstring when present, and a snippet of
+    /// at most 8 lines / 1200 chars from the definition start.
+    fn capture_source_context(
+        &self,
+        node: Node<'_>,
+    ) -> (Option<String>, Option<String>, Option<String>) {
+        const MAX_SNIPPET_LINES: usize = 8;
+        const MAX_SNIPPET_CHARS: usize = 1200;
+        let text = self.text(node);
+        let signature = text
+            .lines()
+            .next()
+            .map(|l| truncate(l.trim(), 200))
+            .filter(|s| !s.is_empty());
+        let mut snippet = String::new();
+        for line in text.lines().take(MAX_SNIPPET_LINES) {
+            let line = line.trim_end();
+            if snippet.len() + line.len() + 1 > MAX_SNIPPET_CHARS {
+                break;
+            }
+            if !snippet.is_empty() {
+                snippet.push('\n');
+            }
+            snippet.push_str(line);
+        }
+        let snippet = truncate(&snippet, MAX_SNIPPET_CHARS);
+        let snippet = if snippet.trim().is_empty() { None } else { Some(snippet) };
+        let docstring = if self.lang == Lang::Python {
+            self.python_docstring(node)
+        } else {
+            None
+        };
+        (signature, docstring, snippet)
+    }
+
+    fn python_docstring(&self, node: Node<'_>) -> Option<String> {
+        let body = node.child_by_field_name("body")?;
+        let first = body.named_child(0)?;
+        if first.kind() != "expression_statement" {
+            return None;
+        }
+        let s = first.named_child(0)?;
+        if s.kind() != "string" {
+            return None;
+        }
+        let raw = self.text(s).trim();
+        let raw = raw.trim_start_matches(|c| {
+            matches!(c, 'r' | 'R' | 'b' | 'B' | 'u' | 'U')
+        });
+        let inner = if let Some(x) = raw.strip_prefix("\"\"\"") {
+            x.strip_suffix("\"\"\"").unwrap_or(x)
+        } else if let Some(x) = raw.strip_prefix("'''") {
+            x.strip_suffix("'''").unwrap_or(x)
+        } else if let Some(x) = raw.strip_prefix('"') {
+            x.strip_suffix('"').unwrap_or(x)
+        } else if let Some(x) = raw.strip_prefix('\'') {
+            x.strip_suffix('\'').unwrap_or(x)
+        } else {
+            raw
+        };
+        let d = truncate(inner.trim(), 300);
+        if d.is_empty() { None } else { Some(d) }
     }
 
     pub(crate) fn record_call(&mut self, node: Node<'_>) {
@@ -186,7 +264,16 @@ impl<'a> Collector<'a> {
     }
 }
 
-pub(crate) fn parse_source(lang: Lang, src: &[u8]) -> ParsedFile {
+fn truncate(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+pub(crate) fn parse_source(lang: Lang, src: &[u8], rel_path: &str) -> ParsedFile {
     let mut parser = Parser::new();
     if let Err(e) = parser.set_language(&lang.language()) {
         eprintln!("warning: cannot load {} grammar: {:?}", lang.name(), e);
@@ -196,7 +283,7 @@ pub(crate) fn parse_source(lang: Lang, src: &[u8]) -> ParsedFile {
         eprintln!("warning: failed to parse {} source", lang.name());
         return ParsedFile::empty(lang);
     };
-    let mut c = Collector::new(lang, src);
+    let mut c = Collector::new(lang, src, rel_path);
     c.visit(tree.root_node());
     ParsedFile {
         language: lang.name().to_string(),

@@ -53,10 +53,46 @@ pub(crate) fn llm_markdown(
                 s.push_str(&format!("  defines: {}\n", defs.join(", ")));
             }
         }
+        let mut sig_lines = String::new();
+        for f in nodes.iter().filter(|m| m.kind == "function" && m.path == n.path) {
+            if let Some(sig) = &f.signature {
+                sig_lines.push_str(&format!("    - `{}`\n", sig));
+            }
+            if let Some(doc) = &f.docstring {
+                sig_lines.push_str(&format!("      doc: {}\n", doc));
+            }
+        }
+        if !sig_lines.is_empty() {
+            s.push_str("  signatures:\n");
+            s.push_str(&sig_lines);
+        }
         if let Some(p) = parsed.and_then(|m| m.get(&n.path)) {
             if !p.imports.is_empty() {
                 s.push_str(&format!("  imports: {}\n", p.imports.join(", ")));
             }
+        }
+    }
+
+    if focus.is_some() {
+        s.push_str("\n## Focused source\n\n");
+        let mut any = false;
+        for f in nodes.iter().filter(|m| m.kind == "function") {
+            if let Some(snippet) = &f.snippet {
+                any = true;
+                let start = f.line.unwrap_or(0);
+                let range = match f.end_line {
+                    Some(end) if end > start => format!("{start}-{end}"),
+                    _ => format!("{start}"),
+                };
+                s.push_str(&format!("### `{}` ({}:{})\n\n", f.id, f.path, range));
+                if let Some(doc) = &f.docstring {
+                    s.push_str(&format!("> {}\n\n", doc));
+                }
+                s.push_str(&format!("```{}\n{}\n```\n\n", f.language, snippet));
+            }
+        }
+        if !any {
+            s.push_str("(no source snippet captured for the focused nodes)\n\n");
         }
     }
 

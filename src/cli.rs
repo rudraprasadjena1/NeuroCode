@@ -245,7 +245,8 @@ fn cmd_scan(args: &[String]) -> i32 {
     println!("Files          : {} ({})", files.len(), lang_str);
     println!("Functions      : {}", stats.functions);
     println!("Edges          : {} contains, {} calls, {} imports", stats.contains, stats.calls, stats.imports);
-    println!("Unresolved     : {} call(s) (external or ambiguous)", stats.unresolved_calls);
+    println!("Resolved       : {} (same-file: {}, imported: {}, unique: {})", stats.resolved_same_file + stats.resolved_imported + stats.resolved_unique, stats.resolved_same_file, stats.resolved_imported, stats.resolved_unique);
+    println!("Unresolved     : {} (external/unknown: {}, ambiguous: {})", stats.unresolved_calls, stats.unresolved_external, stats.unresolved_ambiguous);
     println!("Cache          : {} hit(s), {} parsed", stats.cache_hits, stats.cache_misses);
     println!("Elapsed        : {} ms", start.elapsed().as_millis());
     println!("Graph          : {}{}{}", display_root(&out_path), llm_note, html_note);

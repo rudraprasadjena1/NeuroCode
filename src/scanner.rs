@@ -128,7 +128,7 @@ pub(crate) fn scan_parsed(cache_dir: &Path, works: &[WorkItem], force: bool) -> 
     if !force {
         if let Ok(text) = fs::read_to_string(dir.join("cache.json")) {
             if let Ok(c) = serde_json::from_str::<Cache>(&text) {
-                if c.version == 1 {
+                if c.version == 2 {
                     cache = c;
                 }
             }
@@ -176,7 +176,7 @@ pub(crate) fn scan_parsed(cache_dir: &Path, works: &[WorkItem], force: bool) -> 
                 rel: w.rel.clone(),
                 lang: w.lang,
                 hash: Some(hash),
-                parsed: parse_source(w.lang, &bytes),
+                parsed: parse_source(w.lang, &bytes, &w.rel),
                 cached: false,
             }
         })
@@ -185,7 +185,7 @@ pub(crate) fn scan_parsed(cache_dir: &Path, works: &[WorkItem], force: bool) -> 
     let hits = results.iter().filter(|r| r.cached).count();
     let mut files: BTreeMap<String, ParsedFile> = BTreeMap::new();
     let mut langs: BTreeMap<String, Lang> = BTreeMap::new();
-    let mut new_cache = Cache { version: 1, files: BTreeMap::new() };
+    let mut new_cache = Cache { version: 2, files: BTreeMap::new() };
     for r in results {
         langs.insert(r.rel.clone(), r.lang);
         if let Some(h) = &r.hash {

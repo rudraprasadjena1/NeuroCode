@@ -17,6 +17,13 @@ pub(crate) struct FunctionDef {
     /// Class/impl/module-qualified name, e.g. "Animal.speak" or "Foo::bar".
     pub(crate) qualified: String,
     pub(crate) line: usize,
+    pub(crate) end_line: usize,
+    /// First line of the definition (bounded), for LLM context.
+    pub(crate) signature: Option<String>,
+    /// Python docstring when present (bounded).
+    pub(crate) docstring: Option<String>,
+    /// Bounded source snippet (first lines of the definition).
+    pub(crate) snippet: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -56,6 +63,14 @@ pub(crate) struct GraphNode {
     pub(crate) language: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) line: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) end_line: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) signature: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) docstring: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) snippet: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -247,7 +262,10 @@ fn pick_candidate(cands: &[&Sym], caller_q: Option<&str>) -> Option<String> {
                 .iter()
                 .filter(|s| qualified_prefix(&s.qualified) == pref)
                 .collect();
-            if !m.is_empty() {
+            // Only a unique same-prefix candidate is safe to pick;
+            // duplicates (e.g. same-named classes in several files)
+            // stay unresolved rather than guessing the first.
+            if m.len() == 1 {
                 return Some(m[0].id.clone());
             }
         }
@@ -261,6 +279,11 @@ pub(crate) struct Stats {
     pub(crate) calls: usize,
     pub(crate) imports: usize,
     pub(crate) unresolved_calls: usize,
+    pub(crate) resolved_same_file: usize,
+    pub(crate) resolved_imported: usize,
+    pub(crate) resolved_unique: usize,
+    pub(crate) unresolved_external: usize,
+    pub(crate) unresolved_ambiguous: usize,
     pub(crate) cache_hits: usize,
     pub(crate) cache_misses: usize,
 }
@@ -283,6 +306,10 @@ pub(crate) fn build_graph(
                 path: file.clone(),
                 language: lang.name().to_string(),
                 line: None,
+                end_line: None,
+                signature: None,
+                docstring: None,
+                snippet: None,
             },
         );
     }
@@ -299,6 +326,10 @@ pub(crate) fn build_graph(
                 path: file.clone(),
                 language: langs[file].name().to_string(),
                 line: Some(f.line),
+                end_line: Some(f.end_line),
+                signature: f.signature.clone(),
+                docstring: f.docstring.clone(),
+                snippet: f.snippet.clone(),
             });
             table.entry(bare_name(&f.qualified)).or_default().push(Sym {
                 file: file.clone(),
@@ -342,7 +373,11 @@ pub(crate) fn build_graph(
         }
     }
 
-    let mut unresolved = 0usize;
+    let mut resolved_same_file = 0usize;
+    let mut resolved_imported = 0usize;
+    let mut resolved_unique = 0usize;
+    let mut unresolved_external = 0usize;
+    let mut unresolved_ambiguous = 0usize;
     for (file, parsed) in files {
         for call in &parsed.calls {
             let caller_node = match &call.caller {
@@ -350,7 +385,9 @@ pub(crate) fn build_graph(
                 None => file.clone(),
             };
             let bare = bare_name(&call.callee);
-            let target = table.get(&bare).and_then(|cands| {
+            let mut target: Option<String> = None;
+            let mut how: Option<&str> = None;
+            if let Some(cands) = table.get(&bare) {
                 let as_refs: Vec<&Sym> = cands.iter().collect();
                 let same_file: Vec<&Sym> = as_refs
                     .iter()
@@ -360,29 +397,43 @@ pub(crate) fn build_graph(
                 if !same_file.is_empty() {
                     // Same-file definition wins; ambiguous multi-defs in the
                     // same file stay unresolved unless the class prefix matches.
-                    return pick_candidate(&same_file, call.caller.as_deref());
-                }
-                if let Some(imp_files) = resolved_imports.get(file) {
-                    let imported: Vec<&Sym> = as_refs
-                        .iter()
-                        .copied()
-                        .filter(|s| imp_files.contains(&s.file))
-                        .collect();
+                    target = pick_candidate(&same_file, call.caller.as_deref());
+                    if target.is_some() {
+                        how = Some("same-file");
+                    }
+                } else {
+                    let imported: Vec<&Sym> = match resolved_imports.get(file) {
+                        Some(imp_files) => as_refs
+                            .iter()
+                            .copied()
+                            .filter(|s| imp_files.contains(&s.file))
+                            .collect(),
+                        None => Vec::new(),
+                    };
                     if !imported.is_empty() {
-                        return pick_candidate(&imported, call.caller.as_deref());
+                        target = pick_candidate(&imported, call.caller.as_deref());
+                        if target.is_some() {
+                            how = Some("imported");
+                        }
+                    } else if as_refs.len() == 1 {
+                        target = Some(as_refs[0].id.clone());
+                        how = Some("unique");
                     }
                 }
-                if as_refs.len() == 1 {
-                    Some(as_refs[0].id.clone())
-                } else {
-                    None
-                }
-            });
+            }
             match target {
                 Some(t) => {
                     edges.insert((caller_node, t, "calls".to_string()));
+                    match how {
+                        Some("same-file") => resolved_same_file += 1,
+                        Some("imported") => resolved_imported += 1,
+                        _ => resolved_unique += 1,
+                    }
                 }
-                None => unresolved += 1,
+                None => match table.get(&bare) {
+                    Some(c) if !c.is_empty() => unresolved_ambiguous += 1,
+                    _ => unresolved_external += 1,
+                },
             }
         }
     }
@@ -392,7 +443,12 @@ pub(crate) fn build_graph(
         contains: edges.iter().filter(|e| e.2 == "contains").count(),
         calls: edges.iter().filter(|e| e.2 == "calls").count(),
         imports: edges.iter().filter(|e| e.2 == "imports").count(),
-        unresolved_calls: unresolved,
+        unresolved_calls: unresolved_external + unresolved_ambiguous,
+        resolved_same_file,
+        resolved_imported,
+        resolved_unique,
+        unresolved_external,
+        unresolved_ambiguous,
         cache_hits: 0,
         cache_misses: 0,
     };
@@ -453,6 +509,32 @@ pub(crate) fn focus_subset(
         if e.source == nid || e.target == nid {
             keep.insert(e.source.clone());
             keep.insert(e.target.clone());
+        }
+    }
+    // Containment expansion: when a file is focused, its functions'
+    // call neighbours belong to the neighbourhood too (2-hop via the
+    // contains edges), not just the functions themselves. Function
+    // focus stays strict 1-hop.
+    let focus_is_file = graph
+        .nodes
+        .iter()
+        .find(|n| n.id == nid)
+        .map(|n| n.kind == "file")
+        .unwrap_or(false);
+    if focus_is_file {
+        let contained: Vec<String> = graph
+            .edges
+            .iter()
+            .filter(|e| e.kind == "contains" && keep.contains(&e.source))
+            .map(|e| e.target.clone())
+            .collect();
+        for fid in contained {
+            for e in &graph.edges {
+                if e.source == fid || e.target == fid {
+                    keep.insert(e.source.clone());
+                    keep.insert(e.target.clone());
+                }
+            }
         }
     }
     Ok((

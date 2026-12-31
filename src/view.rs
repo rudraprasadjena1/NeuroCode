@@ -331,6 +331,15 @@ const HTML_TAIL: &str = r###"(function () {
       var keep = {};
       keep[focusId] = 1;
       edges.forEach(function (e) { if (e.source === focusId || e.target === focusId) { keep[e.source] = 1; keep[e.target] = 1; } });
+      var focusNode = null;
+      GRAPH.nodes.forEach(function (n) { if (n.id === focusId) focusNode = n; });
+      if (focusNode && focusNode.kind === "file") {
+        var contained = [];
+        edges.forEach(function (e) { if (e.kind === "contains" && keep[e.source]) contained.push(e.target); });
+        contained.forEach(function (fid) {
+          edges.forEach(function (e) { if (e.source === fid || e.target === fid) { keep[e.source] = 1; keep[e.target] = 1; } });
+        });
+      }
       nodes = nodes.filter(function (n) { return keep[n.id]; });
       edges = edges.filter(function (e) { return keep[e.source] && keep[e.target]; });
     }
@@ -352,7 +361,25 @@ const HTML_TAIL: &str = r###"(function () {
     nodes.filter(function (n) { return n.kind === "file"; }).forEach(function (n) {
       s += "- `" + n.path + "` (" + n.language + ")\n";
       if (defines[n.id] && defines[n.id].length) s += "  defines: " + defines[n.id].join(", ") + "\n";
+      var sigLines = "";
+      nodes.filter(function (m) { return m.kind === "function" && m.path === n.path; }).forEach(function (f) {
+        if (f.signature) sigLines += "    - `" + f.signature + "`\n";
+        if (f.docstring) sigLines += "      doc: " + f.docstring + "\n";
+      });
+      if (sigLines) s += "  signatures:\n" + sigLines;
     });
+    if (focusId) {
+      s += "\n## Focused source\n\n";
+      var anySnippet = false;
+      nodes.filter(function (m) { return m.kind === "function" && m.snippet; }).forEach(function (f) {
+        anySnippet = true;
+        var range = f.end_line && f.line && f.end_line > f.line ? f.line + "-" + f.end_line : String(f.line || 0);
+        s += "#" + "## `" + f.id + "` (" + f.path + ":" + range + ")\n\n";
+        if (f.docstring) s += "> " + f.docstring + "\n\n";
+        s += "```" + f.language + "\n" + f.snippet + "\n```\n\n";
+      });
+      if (!anySnippet) s += "(no source snippet captured for the focused nodes)\n\n";
+    }
     s += "\n## Calls (caller -> callee)\n\n";
     if (callEdges.length) { callEdges.forEach(function (e) { s += "- `" + e.source + "` -> `" + e.target + "`\n"; }); } else { s += "- (none resolved)\n"; }
     s += "\n## File imports\n\n";
