@@ -1,140 +1,225 @@
-# Code Mapping & Visualization Tool
-![Python](https://img.shields.io/badge/Python-3.8%2B-blue?logo=python&logoColor=white)
-![License](https://img.shields.io/badge/License-MIT-green)
+# 🧠 NeuroCode
+
+![Rust](https://img.shields.io/badge/Rust-1.85%2B-orange?logo=rust&logoColor=white)
+![Tree-sitter](https://img.shields.io/badge/Tree--sitter-AST%20parsing-brightgreen)
+![Cytoscape.js](https://img.shields.io/badge/Cytoscape.js-graph%20view-7aa2f7)
 ![Status](https://img.shields.io/badge/Status-Active%20Development-orange)
 ![Inspired By](https://img.shields.io/badge/Inspired%20By-Obsidian-purple)
+![Offline](https://img.shields.io/badge/100%25-Offline-black)
+![License](https://img.shields.io/badge/License-MIT-green)
 
-This project is a **code mapping and visualization tool** inspired by how **Obsidian** visualizes knowledge graphs. Instead of notes, it focuses on **source code**: files, functions, imports, and their relationships.
+**NeuroCode turns a codebase into a living, Obsidian-style mind map** — folders, subfolders, files and functions as glowing nodes, with who-calls-whom and who-imports-whom as edges. It runs **completely offline** from a single fast Rust binary, and can also export a compact Markdown summary of the graph for any LLM.
 
-Think of it as turning a codebase into a living map, where you can *see* how everything connects rather than mentally simulating it line by line.
-
----
-
-## 🎯 Purpose
-
-Large codebases fail in the same way large cities do: navigation becomes hard.
-
-This tool helps you:
-
-* Understand **file-level and function-level dependencies**
-* See **who imports whom** and **who calls what**
-* Generate a **graph view** similar to Obsidian’s graph mode
-* Make reverse‑engineering and code comprehension faster (especially useful for CTFs and security reviews)
+Think of Obsidian's graph view, but for source code instead of notes: instead of reading files one by one and holding the structure in your head, you *see* the structure.
 
 ---
 
-## 🧠 How It Works (Conceptual Flow)
+## 🎯 Why? The problem
 
-1. **Scan source files**
+Large codebases fail the same way large cities do: navigation becomes hard.
 
-   * Walks through the project directory
-   * Identifies supported source files (currently Python-focused)
+- **Finding your way is slow.** Jumping file-to-file with search and imports works, but you never see the whole shape of the system — especially split projects like a Next.js `frontend/` + Django `backend/`, where the story is "these two worlds, connected here".
+- **Scanners drown you in junk.** Anything that walks a repo also walks `node_modules`, `.next` build output, Django `migrations/`, `staticfiles`, minified bundles and framework scaffold (`settings.py`/`wsgi.py` plumbing that merely *runs* the app). The real workflow code becomes a minority of what you see.
+- **LLMs need structure, not file dumps.** Pasting a whole repo into an LLM wastes context and money. A graph neighbourhood ("this function, its callers, its callees, its file") is a far better prompt — but nothing generates it for you.
+- **Cloud tools are not an option for private/legacy code.** Reverse-engineering, CTFs, security audits and proprietary codebases shouldn't be uploaded anywhere to be understood.
 
-2. **Parse code**
+## 💡 How NeuroCode solves it
 
-   * Extracts:
-
-     * Imports
-     * Function definitions
-     * Function calls
-
-3. **Build an internal dependency map**
-
-   * File → File relationships (imports)
-   * Function → Function relationships (calls)
-
-4. **Visualize the graph**
-
-   * Converts the dependency map into a graph structure
-   * Renders it in a node-edge format similar to Obsidian’s graph view
-
----
-
-## 📁 Project Structure
-
-```text
-NeuroCode/
-│
-│
-├── parser/
-│   └── python_parser.py    # AST-based Python code parser
-│
-├── scanner/
-│   ├── scan.py             # Project-wide file scanning logic
-│   ├── cache.py            # Parsed data caching layer
-│   ├── hashh.py            # File/content hashing utilities
-│   └── export_graph.py     # Graph data export (nodes & edges)
-│
-├── storage/                # Persistent storage for parsed data / graphs
-│
-├── web/
-│   └── index.html          # Web-based graph visualization UI
-│
-├── main.py                 # Application entry point
-├── reset_storage.py        # Utility to clear stored graph/cache data
-├── README.md               # Project documentation
-├── LICENSE                 # MIT License
-└── .gitignore              # Git ignore rules
-
-
+```mermaid
+flowchart LR
+    A["Scan<br/>gitignore-aware, junk excluded"] --> B{"Content-hash cache"}
+    B --> C["Parse with tree-sitter<br/>Python · JS · TS/TSX · Rust"]
+    C --> D["Resolve imports & calls<br/>same-file → imported → unique"]
+    D --> E["graph.json"]
+    E --> F["HTML mind map<br/>offline, single file"]
+    E --> G["LLM Markdown export<br/>file or clipboard"]
 ```
 
+1. **Scan** respectfully: `.gitignore` is honoured even outside git repos, and generated/vendor/scaffold folders are skipped by default (plus `--exclude-dir` for anything custom).
+2. **Parse** with tree-sitter grammars — real ASTs, not regex — extracting function/class definitions, imports and call sites, in parallel across cores.
+3. **Cache** by content hash: rescans only re-parse changed files (the test fixture's second scan was 11/11 cache hits in ~15 ms).
+4. **Resolve** raw call names to actual function nodes and imports to actual files, producing a deterministic `graph.json`.
+5. **Visualize** as an offline HTML mind map, and **export** structured Markdown for LLMs — no API key, no network, no server.
+
 ---
 
-## 🔍 Example Output (Logical)
+## ✨ Features
+
+### The graph view (`--html`)
+- **Grouped layout**: one big hexagon hub per top-level folder, joined by a long spine edge — `frontend` on its side, `backend` on its own
+- **Nested boxes**: files live in transparent language-tinted boxes; functions are circles inside their file's box; depth ≥ 2 folders (`api/`, `lib/`, `pkg/`, `src/`) get dashed subfolder boxes, so `folder/folder/file` keeps its structure instead of flattening
+- **Shape = kind, colour = language**:
+
+  | Shape | Meaning |
+  |---|---|
+  | ⬡ Hexagon | Top-level folder hub |
+  | ▭ dashed box | Subfolder |
+  | ▭ solid box | File / module (filename under the box) |
+  | ● Circle | Function (label underneath) |
+
+  Colours: Python blue, JavaScript amber, TypeScript/TSX cyan, Rust pink. Edges: calls (blue, arrows), imports (purple), contains/group (faint, toggleable in the legend)
+- **Smart highlight**: select a function → its box, the linked functions, and *their* boxes glow (with big arrowheads), while unrelated functions in the same boxes stay dimmed. Select a folder hub → the whole folder glows with edges hidden for a clean structural view
+- **Info panel**: click any node for its path/line and clickable Defines / Calls-to / Called-by lists — plus **Copy info** and **Copy LLM context** buttons right in the panel heading
+- **Exports in the page**: *Copy LLM summary* (whole graph) and *Download JSON* in the toolbar; search with Enter-to-cycle; Grouped/Force layout switch; edge-kind toggles in the legend
+- **Fully self-contained**: Cytoscape.js is embedded in the binary — the generated `.html` (≈460 KB) opens in any browser with zero network requests
+
+### Scanning & analysis
+- Languages: **Python, JavaScript, TypeScript, TSX, Rust** (`.py`, `.js/.jsx/.mjs/.cjs`, `.ts/.mts/.cts`, `.tsx`, `.rs`)
+- `.gitignore`-aware walk; junk excluded by default: `node_modules`, `.next`/`.nuxt`, `dist`/`build`/`out`, `target`, venvs & tool caches, `vendor`, Django `migrations/` + `staticfiles/`, `*.min.js`, `manage.py`, and Django's generated startproject package (`settings.py` + `wsgi.py`/`asgi.py` folder — plumbing, not workflow)
+- `--exclude-dir NAME` (repeatable) for anything project-specific
+- Parallel parsing (rayon) + content-hash cache in `.neurocode/cache.json`
+- Call resolution: same-file → imported-file → globally-unique definition; ambiguous/external calls are counted as *unresolved* rather than guessed
+
+### LLM export (optional, offline)
+- CLI: `--llm-md out.md` during scan, or `export-llm graph.json` afterwards
+- `--focus NODE` limits the export to one node + its direct neighbours — the cheapest useful context you can paste into any LLM
+- Also available from inside the HTML graph (Copy LLM summary / Copy LLM context). No API is ever called; you paste where you like
+
+---
+
+## 🚀 Quick start
+
+**Prerequisite:** Rust 1.85+ (edition 2024) via [rustup](https://rustup.rs).
+
+```bash
+git clone https://github.com/<you>/NeuroCode.git
+cd NeuroCode
+cargo build              # debug binary:  ./target/debug/neurocode
+cargo build --release    # optional, faster: ./target/release/neurocode
+```
+
+**Scan a project and open its mind map:**
+
+```bash
+neurocode scan /path/to/your/project --html my-graph.html
+# then open my-graph.html in any browser — no server needed
+```
+
+**Other commands:**
+
+```bash
+neurocode scan <PATH> [--out FILE] [--html FILE] [--llm-md FILE] [--focus NODE] [--exclude-dir DIR]... [--force]
+neurocode render <graph.json> [--out FILE] [--focus NODE]     # HTML from an existing graph
+neurocode export-llm <graph.json> [--out FILE] [--focus NODE] # Markdown for an LLM (stdout if no --out)
+neurocode --help
+```
+
+Examples:
+
+```bash
+# Full combo: graph JSON + HTML mind map + LLM summary
+neurocode scan . --html graph.html --llm-md llm.md
+
+# Just one function's neighbourhood, as LLM context
+neurocode scan . --llm-md context.md --focus "views.py::user_list"
+
+# Skip extra folders
+neurocode scan . --exclude-dir legacy --exclude-dir "src/generated"
+
+# Re-render an old graph.json without rescanning
+neurocode render .neurocode/graph.json --out graph.html
+```
+
+**Output files:** scanning writes `<PATH>/.neurocode/graph.json` (machine-readable graph) and `cache.json` (parse cache) inside the scanned project — add `.neurocode` to that project's `.gitignore`. A scan prints a summary like:
+
+```text
+NeuroCode scan: /path/to/project
+Files          : 5 (python: 2, tsx: 2, typescript: 1)
+Functions      : 9
+Edges          : 9 contains, 5 calls, 1 imports
+Unresolved     : 0 call(s) (external or ambiguous)
+Cache          : 0 hit(s), 5 parsed
+Elapsed        : 13 ms
+```
+
+Rescanning parses only changed files; `--force` re-parses everything.
+
+**Graph JSON shape:**
 
 ```json
 {
-  "main.py": {
-    "imports": ["scanner.scan", "parser.python_parser"],
-    "functions": ["run"],
-    "calls": ["scan_project"]
-  }
+  "version": 1,
+  "root": "/path/to/project",
+  "nodes": [
+    { "id": "backend/api/views.py", "kind": "file", "label": "views.py", "path": "backend/api/views.py", "language": "python" },
+    { "id": "backend/api/views.py::user_list", "kind": "function", "label": "user_list", "path": "backend/api/views.py", "language": "python", "line": 4 }
+  ],
+  "edges": [
+    { "source": "backend/api/views.py", "target": "backend/api/views.py::user_list", "kind": "contains" },
+    { "source": "backend/api/views.py::user_list", "target": "backend/api/views.py::get_user", "kind": "calls" }
+  ]
 }
 ```
 
-This structure is then transformed into a **node graph**:
+---
 
-* Nodes → files / functions
-* Edges → imports / calls
+## 🧩 Architecture
+
+```
+NeuroCode/
+├── Cargo.toml
+├── assets/
+│   └── cytoscape.min.js        vendored MIT library, embedded into the binary
+└── src/
+    ├── main.rs                 entry only: module map + dispatch
+    ├── cli.rs                  arguments + scan / render / export-llm commands
+    ├── scanner.rs              gitignore-aware walk, exclusions, hash cache, parallel parse
+    ├── graph.rs                data model, import/call resolution, graph + focus building
+    ├── llm.rs                  Markdown export for LLMs
+    ├── view.rs                 standalone HTML mind-map generation (template + app script)
+    └── languages/
+        ├── mod.rs              Lang enum + shared Collector (scope stacks, call recording)
+        ├── python/mod.rs       Python node kinds: defs, classes, imports, calls
+        ├── javascript/mod.rs   JS/TS/TSX node kinds (same kinds, grammar swapped in mod.rs)
+        └── rust/mod.rs         Rust node kinds: fns, impl/trait/mod scopes, use paths
+```
+
+| Module | Responsibility |
+|---|---|
+| `cli` | Flag parsing (`--out`, `--html`, `--llm-md`, `--focus`, `--exclude-dir`, `--force`), command dispatch, summaries |
+| `scanner` | Filesystem walk (ripgrep's `ignore` crate), default junk exclusions, Django scaffold detection, FNV-1a content hash + cache, rayon-parallel parsing |
+| `languages` | tree-sitter extraction per language; shared collector qualifies names (`Greeter.run`, `S::boot`) and attributes call sites to their enclosing function |
+| `graph` | Symbol table, import→file resolution (Python dotted paths, JS relative paths, Rust `crate::` paths), name-based call resolution, deterministic graph output, `--focus` subsetting |
+| `llm` | Renders a graph (or focused neighbourhood) as compact Markdown with an analysis prompt |
+| `view` | Renders the graph as one self-contained HTML file: grouped/hub layout, subfolder compounding, shapes/colours, highlight rules, info panel with copy exports, search, legend |
+
+**Design principles:** offline-first (no network anywhere at runtime), deterministic output (sorted nodes/edges — diff-friendly), honest resolution (ambiguous calls are reported unresolved, never guessed), and one static binary with the graph library embedded.
+
+### Tech stack
+
+![Rust](https://img.shields.io/badge/Rust-1.85%2B-orange?logo=rust&logoColor=white)
+![Tree-sitter](https://img.shields.io/badge/Tree--sitter-AST%20parsing-brightgreen)
+![Cytoscape.js](https://img.shields.io/badge/Cytoscape.js-graph%20view-7aa2f7)
+
+| Layer | Technology |
+|---|---|
+| Core binary | Rust (edition 2024), single `neurocode` executable |
+| Parsing | tree-sitter + grammars: python, javascript, typescript, rust |
+| Filesystem walk | `ignore` crate (.gitignore semantics, as in ripgrep) |
+| Parallelism | `rayon` work-stealing thread pool |
+| Data | `serde` / `serde_json`; custom FNV-1a content hash for the parse cache |
+| Visualization | Cytoscape.js (vendored in `assets/`, embedded via `include_str!`), vanilla JS/CSS — zero CDN at runtime |
+| Export | Markdown generated in-process; clipboard/download handled by the page itself |
 
 ---
 
-## 🧪 Current Status
+## ⚠️ Limitations (honest list)
 
-* ✅ Code scanning works
-* ✅ Dependency extraction works
-* ✅ Graph rendering pipeline works
-* ⚠️ UI may initially show a blank page if graph data is empty or malformed (now fixed)
+- **Name-based resolution, not full semantic analysis.** Calls resolve by bare name with same-file → imported-file → globally-unique preference. Dynamic dispatch, reflection, `eval`, and truly ambiguous names (two unrelated `run()`s, no import linking them) stay unresolved — by design, rather than emitting wrong edges
+- Chained/subscript calls (`foo()()`, `handlers[i]()`) and Rust macros are skipped in v0.1
+- The HTML layout is a heuristic grouped/ring layout; on very large repos use `Force` layout, pan/zoom, search and `--focus` exports
+- Generated HTML embeds Cytoscape.js, so each file is ~460 KB (still a single portable file)
 
----
+## 🗺️ Roadmap
 
-## 🛠️ Technologies Used
-
-* Python
-* AST (Abstract Syntax Tree)
-* Graph-based visualization (Obsidian-style logic)
-
----
-
-## 🚀 Future Improvements
-
-* Language-agnostic parsing (C/C++, JavaScript)
-* Interactive UI (zoom, filter, isolate nodes)
-* Security-focused overlays (attack surface mapping)
-* Export to GraphML / JSON for external tools
-
----
-
-## 🧩 Why This Matters
-
-Humans understand **structures**, not raw text.
-
-A graph turns code from something you *read* into something you can *navigate*.
-For reverse engineering, auditing, or learning a new codebase — this is leverage.
-
----
+- [ ] **VS Code extension** — spawn the binary, show the same mind map in a webview, click node → jump to file/line, clipboard LLM export from the editor
+- [ ] Live watch mode: re-scan changed files as you edit
+- [ ] More languages via tree-sitter (Go, Java, C/C++, C#)
+- [ ] Release binaries + CI packaging
+- [ ] Optional direct LLM explain action (bring-your-own API key; export stays the default)
 
 ## 📜 License
 
-MIT License (feel free to learn, fork, and extend)
+MIT License — see the repository LICENSE file. Cytoscape.js is MIT-licensed and vendored under `assets/`.
+
+*Humans understand structures, not raw text. A graph turns code from something you read into something you navigate.*

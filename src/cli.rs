@@ -1,0 +1,323 @@
+//! Command-line interface: argument parsing plus the `scan` and
+//! `export-llm` commands. All real work lives in `scanner`, `graph`,
+//! `languages` and `llm`; this module only wires them together.
+
+use crate::graph::{build_graph, Graph};
+use crate::languages::Lang;
+use crate::llm::llm_markdown;
+use crate::scanner::{self, WorkItem};
+use std::collections::BTreeMap;
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+const HELP: &str = "NeuroCode - offline code graph analyzer (Rust)
+
+USAGE:
+  neurocode scan <PATH> [--out FILE] [--html FILE] [--llm-md FILE] [--focus NODE] [--exclude-dir DIR]... [--force]
+  neurocode render <graph.json> [--out FILE] [--focus NODE]
+  neurocode export-llm <graph.json> [--out FILE] [--focus NODE]
+
+scan PATH scans a file or directory (respecting .gitignore), parses
+Python / JavaScript / TypeScript / Rust, and writes a graph JSON
+(default: <PATH>/.neurocode/graph.json, cache in the same folder).
+--llm-md FILE additionally writes a Markdown summary you can paste
+into any LLM. --html FILE writes a standalone offline HTML graph
+(Obsidian-style; open it in any browser, no server needed).
+--focus NODE limits exports to one node (exact id or unique
+substring) plus its direct neighbours.
+--exclude-dir NAME skips extra folders by name (repeatable).
+Generated folders (node_modules, .next, dist/build, migrations,
+staticfiles, venvs, minified bundles) and Django's startproject
+scaffold package (settings.py + wsgi/asgi) are always skipped.
+";
+
+struct Opts {
+    positional: Vec<String>,
+    out: Option<String>,
+    html: Option<String>,
+    llm_md: Option<String>,
+    focus: Option<String>,
+    exclude_dirs: Vec<String>,
+    force: bool,
+}
+
+fn parse_opts(args: &[String]) -> Result<Opts, String> {
+    let mut o = Opts {
+        positional: Vec::new(),
+        out: None,
+        html: None,
+        llm_md: None,
+        focus: None,
+        exclude_dirs: Vec::new(),
+        force: false,
+    };
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        let value = |i: &mut usize| -> Result<String, String> {
+            *i += 1;
+            args.get(*i)
+                .cloned()
+                .ok_or_else(|| format!("flag {a} needs a value"))
+        };
+        match a.as_str() {
+            "--out" => o.out = Some(value(&mut i)?),
+            "--html" => o.html = Some(value(&mut i)?),
+            "--llm-md" => o.llm_md = Some(value(&mut i)?),
+            "--focus" => o.focus = Some(value(&mut i)?),
+            "--exclude-dir" => o.exclude_dirs.push(value(&mut i)?),
+            "--force" => o.force = true,
+            _ if a.starts_with("--") => return Err(format!("unknown flag {a}")),
+            _ => o.positional.push(a.clone()),
+        }
+        i += 1;
+    }
+    Ok(o)
+}
+
+fn display_root(p: &Path) -> String {
+    let s = p.display().to_string();
+    s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+}
+
+fn cmd_scan(args: &[String]) -> i32 {
+    let opts = match parse_opts(args) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("error: {e}\n\n{HELP}");
+            return 2;
+        }
+    };
+    if opts.focus.is_some() && opts.llm_md.is_none() && opts.html.is_none() {
+        eprintln!("error: --focus only applies together with --llm-md and/or --html");
+        return 2;
+    }
+    let root_in = opts.positional.first().cloned().unwrap_or_else(|| ".".to_string());
+    let root_abs = match fs::canonicalize(&root_in) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("error: cannot access '{root_in}': {e}");
+            return 1;
+        }
+    };
+    let start = Instant::now();
+
+    let (base, works): (PathBuf, Vec<WorkItem>) = if root_abs.is_file() {
+        let Some(lang) = Lang::from_path(&root_abs) else {
+            eprintln!("error: unsupported file type: {}", root_abs.display());
+            return 1;
+        };
+        let base = root_abs.parent().unwrap_or(&root_abs).to_path_buf();
+        let rel = root_abs.file_name().unwrap().to_string_lossy().to_string();
+        (base, vec![WorkItem { rel, abs: root_abs.clone(), lang }])
+    } else {
+        (root_abs.clone(), scanner::collect_files(&root_abs, &opts.exclude_dirs))
+    };
+
+    let outcome = scanner::scan_parsed(&base, &works, opts.force);
+    let files = outcome.files;
+    let langs = outcome.langs;
+    let hits = outcome.cache_hits;
+
+    let (graph, mut stats) = build_graph(&display_root(&base), &files, &langs);
+    stats.cache_hits = hits;
+    stats.cache_misses = files.len() - hits;
+
+    let out_path = match &opts.out {
+        Some(p) => PathBuf::from(p),
+        None => scanner::cache_dir(&base).join("graph.json"),
+    };
+    let write_file = |path: &Path, content: &str| -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+            }
+        }
+        fs::write(path, content).map_err(|e| format!("cannot write {}: {e}", path.display()))
+    };
+
+    let graph_json = serde_json::to_string_pretty(&graph).unwrap_or_default();
+    if let Err(e) = write_file(&out_path, &format!("{graph_json}\n")) {
+        eprintln!("error: {e}");
+        return 1;
+    }
+
+    let mut llm_note = String::new();
+    if let Some(md_path) = &opts.llm_md {
+        match llm_markdown(&graph, Some(&files), opts.focus.as_deref()) {
+            Ok(md) => {
+                if let Err(e) = write_file(Path::new(md_path), &md) {
+                    eprintln!("error: {e}");
+                    return 1;
+                }
+                llm_note = format!("\nLLM markdown : {} ({})", md_path, opts.focus.as_deref().map(|f| format!("focus: {f}")).unwrap_or_else(|| "full graph".into()));
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                return 1;
+            }
+        }
+    }
+
+    let mut html_note = String::new();
+    if let Some(html_path) = &opts.html {
+        match crate::view::render_html(&graph, opts.focus.as_deref()) {
+            Ok(html) => {
+                if let Err(e) = write_file(Path::new(html_path), &html) {
+                    eprintln!("error: {e}");
+                    return 1;
+                }
+                html_note = format!("\nHTML graph   : {}", html_path);
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                return 1;
+            }
+        }
+    }
+
+    let mut by_lang: BTreeMap<&str, usize> = BTreeMap::new();
+    for l in langs.values() {
+        *by_lang.entry(l.name()).or_default() += 1;
+    }
+    let lang_str = by_lang.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join(", ");
+
+    println!("NeuroCode scan: {}", display_root(&base));
+    println!("Files          : {} ({})", files.len(), lang_str);
+    println!("Functions      : {}", stats.functions);
+    println!("Edges          : {} contains, {} calls, {} imports", stats.contains, stats.calls, stats.imports);
+    println!("Unresolved     : {} call(s) (external or ambiguous)", stats.unresolved_calls);
+    println!("Cache          : {} hit(s), {} parsed", stats.cache_hits, stats.cache_misses);
+    println!("Elapsed        : {} ms", start.elapsed().as_millis());
+    println!("Graph          : {}{}{}", display_root(&out_path), llm_note, html_note);
+    0
+}
+
+fn cmd_export(args: &[String]) -> i32 {
+    let opts = match parse_opts(args) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("error: {e}\n\n{HELP}");
+            return 2;
+        }
+    };
+    let Some(graph_path) = opts.positional.first() else {
+        eprintln!("error: export-llm needs a graph.json path\n\n{HELP}");
+        return 2;
+    };
+    let text = match fs::read_to_string(graph_path) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("error: cannot read {graph_path}: {e}");
+            return 1;
+        }
+    };
+    let graph: Graph = match serde_json::from_str(&text) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("error: {graph_path} is not a NeuroCode graph.json: {e}");
+            return 1;
+        }
+    };
+    let md = match llm_markdown(&graph, None, opts.focus.as_deref()) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+    match &opts.out {
+        Some(p) => {
+            let path = Path::new(p);
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    let _ = fs::create_dir_all(parent);
+                }
+            }
+            match fs::write(path, &md) {
+                Ok(()) => println!("Wrote {p}"),
+                Err(e) => {
+                    eprintln!("error: cannot write {p}: {e}");
+                    return 1;
+                }
+            }
+            0
+        }
+        None => {
+            print!("{md}");
+            0
+        }
+    }
+}
+
+fn cmd_render(args: &[String]) -> i32 {
+    let opts = match parse_opts(args) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("error: {e}\n\n{HELP}");
+            return 2;
+        }
+    };
+    let Some(graph_path) = opts.positional.first() else {
+        eprintln!("error: render needs a graph.json path\n\n{HELP}");
+        return 2;
+    };
+    let text = match fs::read_to_string(graph_path) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("error: cannot read {graph_path}: {e}");
+            return 1;
+        }
+    };
+    let graph: Graph = match serde_json::from_str(&text) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("error: {graph_path} is not a NeuroCode graph.json: {e}");
+            return 1;
+        }
+    };
+    let html = match crate::view::render_html(&graph, opts.focus.as_deref()) {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+    let out_path = match &opts.out {
+        Some(p) => PathBuf::from(p),
+        None => Path::new(graph_path).with_extension("html"),
+    };
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = fs::create_dir_all(parent);
+        }
+    }
+    match fs::write(&out_path, &html) {
+        Ok(()) => println!("Wrote {}", out_path.display()),
+        Err(e) => {
+            eprintln!("error: cannot write {}: {e}", out_path.display());
+            return 1;
+        }
+    }
+    0
+}
+
+pub(crate) fn run() -> i32 {
+    let args: Vec<String> = env::args().skip(1).collect();
+    match args.first().map(|s| s.as_str()) {
+        None | Some("--help") | Some("-h") | Some("help") => {
+            print!("{HELP}");
+            0
+        }
+        Some("scan") => cmd_scan(&args[1..]),
+        Some("export-llm") => cmd_export(&args[1..]),
+        Some("render") => cmd_render(&args[1..]),
+        Some(other) => {
+            eprintln!("error: unknown command '{other}'\n\n{HELP}");
+            2
+        }
+    }
+}
